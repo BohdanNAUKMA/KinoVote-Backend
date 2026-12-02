@@ -1,17 +1,51 @@
 """В'юхи API KinoVote."""
 
+from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
-from rest_framework.permissions import AllowAny
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .serializers import RegisterSerializer
+from .models import Movie, Room, RoomMember, RoomMoviePool
+from .serializers import (
+    AddPoolMovieSerializer,
+    RegisterSerializer,
+    RoomMoviePoolSerializer,
+)
 from .tmdb import (
     TMDBServiceError,
+    get_movie_details,
     get_recommendations,
     get_trending_movies,
     search_movies,
 )
+
+
+def _get_room_for_member(room_id: int, user) -> Room:
+    """Повертає кімнату, якщо користувач є її учасником, власником або суперадміном."""
+    room = get_object_or_404(Room, pk=room_id)
+    is_member = (
+        user.is_staff
+        or room.owner_id == user.id
+        or RoomMember.objects.filter(room=room, user=user).exists()
+    )
+    if not is_member:
+        raise PermissionDenied('Ви не є учасником цієї кімнати.')
+    return room
+
+
+def _is_room_admin(room: Room, user) -> bool:
+    """Перевіряє права адміністратора кімнати або суперадміна."""
+    return (
+        user.is_staff
+        or room.owner_id == user.id
+        or RoomMember.objects.filter(
+            room=room,
+            user=user,
+            role=RoomMember.Role.ADMIN,
+        ).exists()
+    )
 
 
 class HealthCheckView(APIView):
@@ -36,7 +70,7 @@ class RegisterView(generics.CreateAPIView):
 
 
 class TMDBSearchView(APIView):
-    """Пошук фільмів у TMDB за параметром ?q=..."""
+    """Пошук фільмів у TMDB за параметром"""
 
     authentication_classes = ()
     permission_classes = (AllowAny,)
@@ -79,7 +113,7 @@ class TMDBTrendingView(APIView):
 
 
 class TMDBRecommendationsView(APIView):
-    """Рекомендації фільмів із виключенням переглянутих (?exclude_ids=1,2)."""
+    """Рекомендації фільмів із виключенням переглянутих """
 
     authentication_classes = ()
     permission_classes = (AllowAny,)
@@ -101,3 +135,100 @@ class TMDBRecommendationsView(APIView):
             )
 
         return Response({'results': results}, status=status.HTTP_200_OK)
+
+
+class RoomMoviePoolView(APIView):
+    """Список фільмів у пулі кімнати та додавання нового кандидата."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        queryset = (
+            RoomMoviePool.objects.filter(room=room)
+            .select_related('movie', 'added_by')
+            .prefetch_related('votes')
+        )
+        serializer = RoomMoviePoolSerializer(
+            queryset,
+            many=True,
+            context={'request': request},
+        )
+        sorted_data = sorted(
+            serializer.data,
+            key=lambda item: (item['average_score'], item['votes_count']),
+            reverse=True,
+        )
+        return Response(sorted_data, status=status.HTTP_200_OK)
+
+    def post(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        input_serializer = AddPoolMovieSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+        tmdb_id = input_serializer.validated_data['tmdb_id']
+
+        movie = Movie.objects.filter(tmdb_id=tmdb_id).first()
+        if not movie:
+            try:
+                details = get_movie_details(tmdb_id)
+            except TMDBServiceError as exc:
+                return Response(
+                    {'detail': str(exc)},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            movie, _ = Movie.objects.get_or_create(
+                tmdb_id=tmdb_id,
+                defaults={
+                    'title': details['title'],
+                    'poster_url': details['poster_url'],
+                    'overview': details['overview'],
+                    'release_year': details['release_year'],
+                    'genres': details['genres'],
+                    'rating': details['rating'],
+                    'trailer_url': details['trailer_url'],
+                },
+            )
+
+        if RoomMoviePool.objects.filter(room=room, movie=movie).exists():
+            return Response(
+                {'detail': 'Цей фільм уже додано до пулу кімнати.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pool_entry = RoomMoviePool.objects.create(
+            room=room,
+            movie=movie,
+            added_by=request.user,
+        )
+        pool_entry = (
+            RoomMoviePool.objects.select_related('movie', 'added_by')
+            .prefetch_related('votes')
+            .get(pk=pool_entry.pk)
+        )
+        output_serializer = RoomMoviePoolSerializer(
+            pool_entry,
+            context={'request': request},
+        )
+        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class RoomMoviePoolDetailView(APIView):
+    """Видалення фільму з пулу кімнати."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def delete(self, request, room_id: int, pool_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        pool_entry = get_object_or_404(RoomMoviePool, pk=pool_id, room=room)
+
+        if (
+            pool_entry.added_by_id != request.user.id
+            and not _is_room_admin(room, request.user)
+        ):
+            raise PermissionDenied(
+                'Видалити фільм може лише його автор або адмін кімнати.'
+            )
+
+        pool_entry.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
