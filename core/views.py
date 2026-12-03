@@ -7,11 +7,20 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Movie, Room, RoomMember, RoomMoviePool
+from .models import (
+    Movie,
+    Room,
+    RoomMember,
+    RoomMoviePool,
+    Vote,
+    WatchedMovie,
+)
 from .serializers import (
     AddPoolMovieSerializer,
     RegisterSerializer,
     RoomMoviePoolSerializer,
+    VoteInputSerializer,
+    WatchedMovieSerializer,
 )
 from .tmdb import (
     TMDBServiceError,
@@ -70,7 +79,7 @@ class RegisterView(generics.CreateAPIView):
 
 
 class TMDBSearchView(APIView):
-    """Пошук фільмів у TMDB за параметром"""
+    """Пошук фільмів у TMDB за параметром ?q=..."""
 
     authentication_classes = ()
     permission_classes = (AllowAny,)
@@ -113,7 +122,7 @@ class TMDBTrendingView(APIView):
 
 
 class TMDBRecommendationsView(APIView):
-    """Рекомендації фільмів із виключенням переглянутих """
+    """Рекомендації фільмів із виключенням переглянутих (?exclude_ids=1,2)."""
 
     authentication_classes = ()
     permission_classes = (AllowAny,)
@@ -232,3 +241,106 @@ class RoomMoviePoolDetailView(APIView):
 
         pool_entry.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RoomMovieVoteView(APIView):
+    """Виставлення або оновлення оцінки (1–5) для фільму з пулу."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, room_id: int, pool_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        if room.status != Room.Status.VOTING:
+            return Response(
+                {'detail': 'Голосування в цій кімнаті зараз не активне.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pool_entry = get_object_or_404(RoomMoviePool, pk=pool_id, room=room)
+        vote_serializer = VoteInputSerializer(data=request.data)
+        vote_serializer.is_valid(raise_exception=True)
+
+        Vote.objects.update_or_create(
+            pool_entry=pool_entry,
+            user=request.user,
+            defaults={'score': vote_serializer.validated_data['score']},
+        )
+
+        refreshed_entry = (
+            RoomMoviePool.objects.select_related('movie', 'added_by')
+            .prefetch_related('votes')
+            .get(pk=pool_entry.pk)
+        )
+        output_serializer = RoomMoviePoolSerializer(
+            refreshed_entry,
+            context={'request': request},
+        )
+        return Response(output_serializer.data, status=status.HTTP_200_OK)
+
+
+class RoomWatchedMoviesView(APIView):
+    """Історія переглянутих фільмів у кімнаті."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        queryset = WatchedMovie.objects.filter(room=room).select_related('movie')
+        serializer = WatchedMovieSerializer(queryset, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class RoomMarkMovieWatchedView(APIView):
+    """Фіксація переможця: переносить фільм у «Переглянуто» та прибирає з пулу."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, room_id: int, pool_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        pool_entry = get_object_or_404(
+            RoomMoviePool.objects.select_related('movie'),
+            pk=pool_id,
+            room=room,
+        )
+
+        watched_entry, _ = WatchedMovie.objects.get_or_create(
+            room=room,
+            movie=pool_entry.movie,
+        )
+        pool_entry.delete()
+
+        serializer = WatchedMovieSerializer(watched_entry)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class RoomRecommendationsView(APIView):
+    """Персональні рекомендації для кімнати з виключенням переглянутих і пулу."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        watched_ids = set(
+            WatchedMovie.objects.filter(room=room).values_list(
+                'movie__tmdb_id',
+                flat=True,
+            )
+        )
+        pool_ids = set(
+            RoomMoviePool.objects.filter(room=room).values_list(
+                'movie__tmdb_id',
+                flat=True,
+            )
+        )
+
+        try:
+            results = get_recommendations(
+                exclude_tmdb_ids=watched_ids | pool_ids
+            )
+        except TMDBServiceError as exc:
+            return Response(
+                {'detail': str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        return Response({'results': results}, status=status.HTTP_200_OK)

@@ -5,8 +5,12 @@ from django.urls import path
 from .views import (
     HealthCheckView,
     RegisterView,
+    RoomMarkMovieWatchedView,
     RoomMoviePoolDetailView,
     RoomMoviePoolView,
+    RoomMovieVoteView,
+    RoomRecommendationsView,
+    RoomWatchedMoviesView,
     TMDBRecommendationsView,
     TMDBSearchView,
     TMDBTrendingView,
@@ -31,5 +35,25 @@ urlpatterns = [
         'rooms/<int:room_id>/movies/<int:pool_id>/',
         RoomMoviePoolDetailView.as_view(),
         name='room-movie-pool-detail',
+    ),
+    path(
+        'rooms/<int:room_id>/movies/<int:pool_id>/vote/',
+        RoomMovieVoteView.as_view(),
+        name='room-movie-vote',
+    ),
+    path(
+        'rooms/<int:room_id>/movies/<int:pool_id>/watch/',
+        RoomMarkMovieWatchedView.as_view(),
+        name='room-movie-watch',
+    ),
+    path(
+        'rooms/<int:room_id>/watched/',
+        RoomWatchedMoviesView.as_view(),
+        name='room-watched-movies',
+    ),
+    path(
+        'rooms/<int:room_id>/recommendations/',
+        RoomRecommendationsView.as_view(),
+        name='room-recommendations',
     ),
 ]
