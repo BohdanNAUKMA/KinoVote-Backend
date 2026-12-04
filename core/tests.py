@@ -270,3 +270,285 @@ class TMDBAndVotingAPITests(APITestCase):
         url = reverse('room-movie-pool', kwargs={'room_id': self.room.id})
         response = self.client.get(url)
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class UserProfileAndEmailLoginTests(APITestCase):
+    """Тести входу за email та ендпоінта профілю /api/auth/me/."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='alice',
+            email='alice@example.com',
+            password=TEST_PASSWORD,
+        )
+
+    def test_obtain_token_with_email(self):
+        # Email перевіряється без урахування регістру
+        response = self.client.post(
+            reverse('token_obtain_pair'),
+            {'username': 'Alice@Example.com', 'password': TEST_PASSWORD},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('access', response.data)
+        self.assertIn('refresh', response.data)
+
+    def test_obtain_token_with_email_and_wrong_password(self):
+        response = self.client.post(
+            reverse('token_obtain_pair'),
+            {'username': 'alice@example.com', 'password': 'wrong-password'},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_me_returns_current_user_profile(self):
+        token = self.client.post(
+            reverse('token_obtain_pair'),
+            {'username': 'alice@example.com', 'password': TEST_PASSWORD},
+        ).data['access']
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+
+        response = self.client.get(reverse('auth-me'))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data,
+            {
+                'id': self.user.id,
+                'username': 'alice',
+                'name': 'alice',
+                'email': 'alice@example.com',
+                'is_staff': False,
+                'isSuperAdmin': False,
+            },
+        )
+
+    def test_me_requires_authentication(self):
+        response = self.client.get(reverse('auth-me'))
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class RoomsAPITests(APITestCase):
+    """Тести CRUD кімнат, входу за інвайт-кодом та керування учасниками."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            username='host_user',
+            email='host@example.com',
+            password=TEST_PASSWORD,
+        )
+        self.member = User.objects.create_user(
+            username='guest_user',
+            email='guest@example.com',
+            password=TEST_PASSWORD,
+        )
+        self.superadmin = User.objects.create_user(
+            username='super_admin',
+            email='super@example.com',
+            password=TEST_PASSWORD,
+            is_staff=True,
+        )
+
+        self.room = Room.objects.create(
+            name='Сімейний кіновечір',
+            owner=self.owner,
+            status=Room.Status.VOTING,
+        )
+        RoomMember.objects.create(
+            room=self.room,
+            user=self.owner,
+            role=RoomMember.Role.ADMIN,
+        )
+        RoomMember.objects.create(
+            room=self.room,
+            user=self.member,
+            role=RoomMember.Role.MEMBER,
+        )
+        self.detail_url = reverse(
+            'room-detail', kwargs={'room_id': self.room.id}
+        )
+
+    def test_create_room_adds_owner_as_admin(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(
+            reverse('room-list-create'),
+            {'name': 'Нова кімната'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        room = Room.objects.get(pk=response.data['id'])
+        self.assertEqual(room.owner, self.member)
+        self.assertEqual(response.data['status'], Room.Status.VOTING)
+        self.assertTrue(response.data['isVotingActive'])
+        self.assertEqual(response.data['code'], room.invite_code)
+        self.assertEqual(response.data['hostEmail'], 'guest@example.com')
+        self.assertEqual(response.data['movies'], [])
+        self.assertEqual(
+            response.data['participants'],
+            [
+                {
+                    'id': self.member.id,
+                    'name': 'guest_user',
+                    'email': 'guest@example.com',
+                    'isHost': True,
+                },
+            ],
+        )
+        self.assertTrue(
+            RoomMember.objects.filter(
+                room=room,
+                user=self.member,
+                role=RoomMember.Role.ADMIN,
+            ).exists()
+        )
+
+    def test_list_rooms_and_superadmin_sees_all(self):
+        Room.objects.create(name='Чужа кімната', owner=self.superadmin)
+        url = reverse('room-list-create')
+
+        # Учасник бачить лише свої кімнати, навіть з ?all=true
+        self.client.force_authenticate(user=self.member)
+        member_resp = self.client.get(url, {'all': 'true'})
+        self.assertEqual(member_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [room['id'] for room in member_resp.data],
+            [self.room.id],
+        )
+
+        # Суперадмін з ?all=true бачить усі кімнати платформи
+        self.client.force_authenticate(user=self.superadmin)
+        admin_resp = self.client.get(url, {'all': 'true'})
+        self.assertEqual(admin_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(admin_resp.data), Room.objects.count())
+
+    def test_join_room_by_invite_code(self):
+        newcomer = User.objects.create_user(
+            username='newcomer',
+            email='newcomer@example.com',
+            password=TEST_PASSWORD,
+        )
+        self.client.force_authenticate(user=newcomer)
+        url = reverse('room-join')
+
+        response = self.client.post(
+            url,
+            {'code': f'  {self.room.invite_code}  '},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.room.id)
+        self.assertTrue(
+            RoomMember.objects.filter(
+                room=self.room,
+                user=newcomer,
+                role=RoomMember.Role.MEMBER,
+            ).exists()
+        )
+        participant_ids = [p['id'] for p in response.data['participants']]
+        self.assertIn(newcomer.id, participant_ids)
+
+        # Повторний вхід не створює дублікат членства
+        self.client.post(url, {'code': self.room.invite_code}, format='json')
+        self.assertEqual(
+            RoomMember.objects.filter(room=self.room, user=newcomer).count(),
+            1,
+        )
+
+    def test_join_room_with_unknown_code_returns_404(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(
+            reverse('room-join'),
+            {'code': 'NOPE0000'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_room_admin_toggles_voting_status(self):
+        self.client.force_authenticate(user=self.owner)
+
+        paused = self.client.patch(
+            self.detail_url,
+            {'isVotingActive': False},
+            format='json',
+        )
+        self.assertEqual(paused.status_code, status.HTTP_200_OK)
+        self.assertFalse(paused.data['isVotingActive'])
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.status, Room.Status.WAITING)
+
+        resumed = self.client.patch(
+            self.detail_url,
+            {'status': Room.Status.VOTING},
+            format='json',
+        )
+        self.assertEqual(resumed.status_code, status.HTTP_200_OK)
+        self.assertTrue(resumed.data['isVotingActive'])
+
+    def test_non_admin_cannot_toggle_voting_status(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.patch(
+            self.detail_url,
+            {'isVotingActive': False},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.status, Room.Status.VOTING)
+
+    def test_superadmin_can_delete_room(self):
+        self.client.force_authenticate(user=self.superadmin)
+
+        response = self.client.delete(self.detail_url)
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Room.objects.filter(pk=self.room.id).exists())
+
+    def test_non_admin_cannot_delete_room(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.delete(self.detail_url)
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Room.objects.filter(pk=self.room.id).exists())
+
+    def test_room_admin_removes_participant_but_not_owner(self):
+        self.client.force_authenticate(user=self.owner)
+
+        owner_url = reverse(
+            'room-participant-delete',
+            kwargs={'room_id': self.room.id, 'user_id': self.owner.id},
+        )
+        owner_resp = self.client.delete(owner_url)
+        self.assertEqual(owner_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        member_url = reverse(
+            'room-participant-delete',
+            kwargs={'room_id': self.room.id, 'user_id': self.member.id},
+        )
+        member_resp = self.client.delete(member_url)
+        self.assertEqual(member_resp.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(
+            RoomMember.objects.filter(
+                room=self.room,
+                user=self.member,
+            ).exists()
+        )
+
+    def test_non_admin_cannot_remove_participant(self):
+        self.client.force_authenticate(user=self.member)
+        url = reverse(
+            'room-participant-delete',
+            kwargs={'room_id': self.room.id, 'user_id': self.owner.id},
+        )
+
+        response = self.client.delete(url)
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)

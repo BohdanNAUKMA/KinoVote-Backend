@@ -1,11 +1,14 @@
 """В'юхи API KinoVote."""
 
+from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .models import (
     Movie,
@@ -17,8 +20,14 @@ from .models import (
 )
 from .serializers import (
     AddPoolMovieSerializer,
+    EmailOrUsernameTokenObtainPairSerializer,
     RegisterSerializer,
+    RoomCreateSerializer,
+    RoomJoinSerializer,
     RoomMoviePoolSerializer,
+    RoomSerializer,
+    RoomStatusUpdateSerializer,
+    UserProfileSerializer,
     VoteInputSerializer,
     WatchedMovieSerializer,
 )
@@ -76,6 +85,160 @@ class RegisterView(generics.CreateAPIView):
     serializer_class = RegisterSerializer
     authentication_classes = ()
     permission_classes = (AllowAny,)
+
+
+class CustomTokenObtainPairView(TokenObtainPairView):
+    """Отримання пари JWT-токенів за username або email."""
+
+    serializer_class = EmailOrUsernameTokenObtainPairSerializer
+
+
+class CurrentUserView(generics.RetrieveAPIView):
+    """Профіль поточного автентифікованого користувача."""
+
+    serializer_class = UserProfileSerializer
+    permission_classes = (IsAuthenticated,)
+
+    def get_object(self):
+        return self.request.user
+
+
+def _rooms_queryset():
+    """Базовий queryset кімнат з підвантаженими власником і учасниками."""
+    return Room.objects.select_related('owner').prefetch_related(
+        'members__user'
+    )
+
+
+def _serialize_room(room_id: int) -> dict:
+    """Повертає серіалізовані дані кімнати з актуальними учасниками."""
+    return RoomSerializer(_rooms_queryset().get(pk=room_id)).data
+
+
+class RoomListCreateView(APIView):
+    """Список кімнат користувача та створення нової кімнати."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        user = request.user
+        show_all = request.query_params.get('all', '').lower() == 'true'
+        queryset = _rooms_queryset()
+
+        # Суперадмін з ?all=true бачить усі кімнати платформи
+        if not (show_all and user.is_staff):
+            queryset = queryset.filter(
+                Q(owner=user) | Q(members__user=user)
+            ).distinct()
+
+        serializer = RoomSerializer(
+            queryset.order_by('-created_at'),
+            many=True,
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        input_serializer = RoomCreateSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+
+        # Кімната та членство власника створюються атомарно
+        with transaction.atomic():
+            room = Room.objects.create(
+                name=input_serializer.validated_data['name'],
+                owner=request.user,
+                status=Room.Status.VOTING,
+            )
+            RoomMember.objects.create(
+                room=room,
+                user=request.user,
+                role=RoomMember.Role.ADMIN,
+            )
+
+        return Response(
+            _serialize_room(room.pk),
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class RoomJoinView(APIView):
+    """Вхід до кімнати за інвайт-кодом."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request):
+        input_serializer = RoomJoinSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+        code = input_serializer.validated_data['code'].strip()
+
+        room = Room.objects.filter(invite_code__iexact=code).first()
+        if room is None:
+            return Response(
+                {'detail': 'Кімнату з таким кодом не знайдено.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        RoomMember.objects.get_or_create(
+            room=room,
+            user=request.user,
+            defaults={'role': RoomMember.Role.MEMBER},
+        )
+        return Response(_serialize_room(room.pk), status=status.HTTP_200_OK)
+
+
+class RoomDetailView(APIView):
+    """Перегляд, зміна статусу голосування та видалення кімнати."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        return Response(_serialize_room(room.pk), status=status.HTTP_200_OK)
+
+    def patch(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        if not _is_room_admin(room, request.user):
+            raise PermissionDenied(
+                'Змінювати статус голосування може лише адмін кімнати.'
+            )
+
+        input_serializer = RoomStatusUpdateSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+        room.status = input_serializer.get_new_status()
+        room.save(update_fields=['status'])
+
+        return Response(_serialize_room(room.pk), status=status.HTTP_200_OK)
+
+    def delete(self, request, room_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        if not (request.user.is_staff or room.owner_id == request.user.id):
+            raise PermissionDenied(
+                'Видалити кімнату може лише її власник або суперадмін.'
+            )
+
+        room.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RoomParticipantDeleteView(APIView):
+    """Видалення учасника з кімнати адміністратором."""
+
+    permission_classes = (IsAuthenticated,)
+
+    def delete(self, request, room_id: int, user_id: int):
+        room = _get_room_for_member(room_id, request.user)
+        if not _is_room_admin(room, request.user):
+            raise PermissionDenied(
+                'Видаляти учасників може лише адмін кімнати.'
+            )
+        if user_id == room.owner_id:
+            return Response(
+                {'detail': 'Неможливо видалити власника кімнати.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        membership = get_object_or_404(RoomMember, room=room, user_id=user_id)
+        membership.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class TMDBSearchView(APIView):
