@@ -4,10 +4,50 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from .models import Movie, RoomMoviePool, WatchedMovie
 
 User = get_user_model()
+
+
+class UserProfileSerializer(serializers.ModelSerializer):
+    """Профіль поточного користувача у форматі, зручному для фронтенду."""
+
+    # Псевдоніми полів, які очікує фронтенд
+    name = serializers.CharField(source='username', read_only=True)
+    isSuperAdmin = serializers.BooleanField(source='is_staff', read_only=True)
+
+    class Meta:
+        model = User
+        fields = (
+            'id',
+            'username',
+            'name',
+            'email',
+            'is_staff',
+            'isSuperAdmin',
+        )
+        read_only_fields = fields
+
+
+class EmailOrUsernameTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """Видача JWT-токенів з входом як за username, так і за email."""
+
+    def validate(self, attrs):
+        login = attrs.get(self.username_field, '')
+        # Якщо передано email і немає користувача з таким username,
+        # шукаємо користувача за email та підставляємо його username
+        if (
+            '@' in login
+            and not User.objects.filter(
+                **{User.USERNAME_FIELD: login}
+            ).exists()
+        ):
+            user = User.objects.filter(email__iexact=login).first()
+            if user is not None:
+                attrs[self.username_field] = user.get_username()
+        return super().validate(attrs)
 
 
 class RegisterSerializer(serializers.ModelSerializer):

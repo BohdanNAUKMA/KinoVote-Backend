@@ -6,6 +6,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .models import (
     Movie,
@@ -17,8 +18,10 @@ from .models import (
 )
 from .serializers import (
     AddPoolMovieSerializer,
+    EmailOrUsernameTokenObtainPairSerializer,
     RegisterSerializer,
     RoomMoviePoolSerializer,
+    UserProfileSerializer,
     VoteInputSerializer,
     WatchedMovieSerializer,
 )
@@ -76,6 +79,22 @@ class RegisterView(generics.CreateAPIView):
     serializer_class = RegisterSerializer
     authentication_classes = ()
     permission_classes = (AllowAny,)
+
+
+class CustomTokenObtainPairView(TokenObtainPairView):
+    """Отримання пари JWT-токенів за username або email."""
+
+    serializer_class = EmailOrUsernameTokenObtainPairSerializer
+
+
+class CurrentUserView(generics.RetrieveAPIView):
+    """Профіль поточного автентифікованого користувача."""
+
+    serializer_class = UserProfileSerializer
+    permission_classes = (IsAuthenticated,)
+
+    def get_object(self):
+        return self.request.user
 
 
 class TMDBSearchView(APIView):

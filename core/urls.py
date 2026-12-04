@@ -3,6 +3,7 @@
 from django.urls import path
 
 from .views import (
+    CurrentUserView,
     HealthCheckView,
     RegisterView,
     RoomMarkMovieWatchedView,
@@ -18,6 +19,7 @@ from .views import (
 
 urlpatterns = [
     path('auth/register/', RegisterView.as_view(), name='register'),
+    path('auth/me/', CurrentUserView.as_view(), name='auth-me'),
     path('health/', HealthCheckView.as_view(), name='health'),
     path('tmdb/search/', TMDBSearchView.as_view(), name='tmdb-search'),
     path('tmdb/trending/', TMDBTrendingView.as_view(), name='tmdb-trending'),
