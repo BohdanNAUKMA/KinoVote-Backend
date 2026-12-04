@@ -37,7 +37,7 @@ SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-local-development-key')
 
 DEBUG = env_bool('DEBUG', default=False)
 
-ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', default='localhost,127.0.0.1')
+ALLOWED_HOSTS = ['*'] if DEBUG else env_list('ALLOWED_HOSTS', default='localhost,127.0.0.1')
 
 # Ключ доступу до The Movie Database API
 TMDB_API_KEY = os.getenv('TMDB_API_KEY', '')
@@ -156,11 +156,13 @@ MAILERS = {
 }
 
 
-# CORS: дозволяємо запити з фронтенду (Vite dev server)
-
+# CORS: дозволяємо запити з будь-якого порту під час розробки
+CORS_ALLOW_ALL_ORIGINS = DEBUG
 CORS_ALLOWED_ORIGINS = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
+    'http://localhost:5174',
+    'http://127.0.0.1:5174',
 ]
 
 
