@@ -6,7 +6,13 @@ from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from .models import Movie, RoomMoviePool, WatchedMovie
+from .models import (
+    Movie,
+    Room,
+    RoomMember,
+    RoomMoviePool,
+    WatchedMovie,
+)
 
 User = get_user_model()
 
@@ -94,6 +100,92 @@ class RegisterSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data.pop('password2')
         return User.objects.create_user(**validated_data)
+
+
+class RoomSerializer(serializers.ModelSerializer):
+    """Кімната у форматі, який очікує фронтенд."""
+
+    code = serializers.CharField(source='invite_code', read_only=True)
+    isVotingActive = serializers.SerializerMethodField()
+    hostEmail = serializers.EmailField(source='owner.email', read_only=True)
+    movies = serializers.SerializerMethodField()
+    participants = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Room
+        fields = (
+            'id',
+            'name',
+            'code',
+            'invite_code',
+            'status',
+            'isVotingActive',
+            'hostEmail',
+            'movies',
+            'participants',
+        )
+        read_only_fields = fields
+
+    def get_isVotingActive(self, obj):
+        return obj.status == Room.Status.VOTING
+
+    def get_movies(self, obj):
+        # Фільми кімнати завантажуються окремим ендпоінтом пулу
+        return []
+
+    def get_participants(self, obj):
+        # members.all() використовує prefetch_related('members__user'),
+        # якщо його виконано у в'юсі
+        return [
+            {
+                'id': member.user.id,
+                'name': member.user.username,
+                'email': member.user.email,
+                'isHost': (
+                    member.role == RoomMember.Role.ADMIN
+                    or member.user_id == obj.owner_id
+                ),
+            }
+            for member in obj.members.all()
+        ]
+
+
+class RoomCreateSerializer(serializers.Serializer):
+    """Валідація даних для створення кімнати."""
+
+    name = serializers.CharField(max_length=100)
+
+
+class RoomJoinSerializer(serializers.Serializer):
+    """Валідація інвайт-коду для входу в кімнату."""
+
+    code = serializers.CharField(max_length=50)
+
+
+class RoomStatusUpdateSerializer(serializers.Serializer):
+    """Валідація зміни статусу голосування кімнати."""
+
+    isVotingActive = serializers.BooleanField(required=False)
+    status = serializers.ChoiceField(
+        choices=Room.Status.choices,
+        required=False,
+    )
+
+    def validate(self, attrs):
+        if 'isVotingActive' not in attrs and 'status' not in attrs:
+            raise serializers.ValidationError(
+                'Передайте поле "isVotingActive" або "status".'
+            )
+        return attrs
+
+    def get_new_status(self):
+        """Повертає новий статус кімнати; явний status має пріоритет."""
+        data = self.validated_data
+        if 'status' in data:
+            return data['status']
+        if data['isVotingActive']:
+            return Room.Status.VOTING
+        return Room.Status.WAITING
 
 
 class MovieSerializer(serializers.ModelSerializer):
